@@ -1,0 +1,35 @@
+(library
+ (public_name restate)
+ (flags
+  (:standard -alert -deprecated))
+ (preprocess
+  (per_module
+   ((pps ppx_jane)
+    Client
+    Endpoint
+    Pb_json
+    Sdk
+    Service)))
+ (libraries
+  core
+  core_unix.uuid
+  async
+  jsont
+  jsont.bytesrw
+  ocaml-protoc-plugin
+  ocaml-protoc-plugin.google_types
+  h2-async
+  logs
+  http-date
+  ptime.clock
+  uri
+  navette-async.httpc
+  navette-httpc))
+
+(rule
+ (targets protocol.ml discovery.ml)
+ (deps
+  (:proto
+   (glob_files_rec *.proto)))
+ (action
+  (run protoc "--ocaml_out=open=Google_types;open=Base:." %{proto})))
