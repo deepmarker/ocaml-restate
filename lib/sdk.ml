@@ -8,21 +8,19 @@ let src = Logs.Src.create "restate.sdk"
 
 module Lo = (val Logs.src_log src : Logs.LOG)
 
-let handle_discover _addr reqd svcs =
+let handle_discover (req : Httpd_async.request) svcs =
   (* check accept headers *)
-  let req = H2.Reqd.request reqd in
-  let accepted = H2.Headers.get_exn req.headers "accept" in
+  let accepted = Option.value_exn (Navette_kit.Headers.get req.headers "accept") in
   let accepted = String.split accepted ~on:',' in
   let accepted = List.map ~f:String.strip accepted in
   List.iter accepted ~f:(fun x -> Lo.debug (fun m -> m "Client accepts %s" x));
   (* there are several versions of endpoint manifest. *)
   (* Send endpoint manifest *)
   let endp = Endpoint.create svcs in
-  let headers = H2.Headers.of_list [ "content-type", List.rev accepted |> List.hd_exn ] in
-  let resp = H2.Response.create ~headers `OK in
+  let headers = [ "content-type", List.rev accepted |> List.hd_exn ] in
   let js_string = Result.ok_or_failwith (Jsont_bytesrw.encode_string Endpoint.jsont endp) in
   Lo.debug (fun m -> m "%s" js_string);
-  H2.Reqd.respond_with_string reqd resp js_string
+  Httpd_async.response ~headers 200 (String js_string)
 ;;
 
 (* Messages exchanged between the SDK and the Server. *)
@@ -107,15 +105,12 @@ module Msg = struct
 
   (* Cannot write packed directly because I cannot name the type in
      advance. *)
-  let write w msg =
+  let add_to b msg =
     let contents = Runtime.Writer.contents (to_proto msg) in
     let len = String.length contents in
     let hdr = Int64.((of_int_exn (code msg) lsl 48) lor of_int_exn len) in
-    let buf = Iobuf.create ~len:(len + 8) in
-    Iobuf.Fill.int64_t_be buf hdr;
-    Iobuf.Fill.stringo buf contents;
-    Iobuf.flip_lo buf;
-    H2.Body.Writer.write_bigstring w (Iobuf.Expert.to_bigstring_shared buf)
+    Stdlib.Buffer.add_int64_be b hdr;
+    Buffer.add_string b contents
   ;;
 
   let message_id = function
@@ -348,44 +343,36 @@ let run_handler monitor f ctx input output r w history =
   last_messages >>| fun () -> Pipe.close w
 ;;
 
-let send_out_messages reqd r =
+let send_out_messages r =
   let now =
     let t = Ptime_clock.now () in
     let date, (time, _tz) = Ptime.to_date_time t in
     `IMF (Ptime.weekday t, date, time)
   in
   let headers =
-    H2.Headers.of_list
       [ "content-type", "application/vnd.restate.invocation.v5"
       ; "x-restate-server", "restate-sdk-ocaml/v0.0.0" (* TODO: dynamic *)
       ; "date", Http_date.encode now
       ]
   in
-  let response = H2.Response.create ~headers `OK in
-  let w = H2.Reqd.respond_with_streaming ~flush_headers_immediately:true reqd response in
-  (* continue on error? *)
-  let rec loop () =
+  let next () =
     Pipe.read' r
-    >>= function
+    >>| function
     | `Eof ->
       (* The invocation is over: end the stream so the runtime completes it
          at once. *)
-      H2.Body.Writer.close w;
-      Deferred.unit
+      None
     | `Ok msgs ->
-      (* Write as many messages as possible and flush. *)
+      let b = Buffer.create 256 in
       Queue.iter msgs ~f:(fun msg ->
         Lo.debug (fun m -> m "-> %a" Msg.pp msg);
-        Msg.write w msg);
-      (* Needed? *)
-      let iv = Ivar.create () in
-      H2.Body.Writer.flush w (Ivar.fill_exn iv);
-      Ivar.read iv
-      >>= (function
-       | `Closed -> Deferred.unit
-       | `Written -> loop ())
+        Msg.add_to b msg);
+      Some (Buffer.contents b)
   in
-  loop ()
+  (* When the runtime leaves, nobody reads [r] anymore and the handler waits on its next
+     message forever. Closing [r] would fail the step instead, and the handler would go on
+     to deal with an error that never happened. *)
+  Httpd_async.response ~headers 200 (Httpd_async.stream next)
 ;;
 
 module Parser = struct
@@ -439,7 +426,7 @@ module Parser = struct
   ;;
 end
 
-let on_invoke reqd svcs svc hdl =
+let on_invoke (req : Httpd_async.request) svcs svc hdl =
   (* TODO: An arbitrary path MAY prepend the aforementioned path format. *)
   (* Find the handler named hdl from svc named svc. *)
   match Map.find svcs svc with
@@ -509,9 +496,6 @@ let on_invoke reqd svcs svc hdl =
                 history)
          | Workflow _ -> assert false));
     Lo.debug (fun m -> m "invoke");
-    let reqb = H2.Reqd.request_body reqd in
-    (* It will not send EOF. *)
-    don't_wait_for (within' ~monitor (fun () -> send_out_messages reqd sdk_r));
     Monitor.detach_and_iter_errors monitor ~f:(fun exn ->
       Lo.err (fun m -> m "got exn from monitor: %a" Exn.pp exn);
       (* Guess we need to close the interaction with an error here. *)
@@ -519,35 +503,28 @@ let on_invoke reqd svcs svc hdl =
       let err = Protocol.ErrorMessage.make ~message () in
       (* The pipe is closed once the invocation has ended. *)
       Pipe.write_without_pushback_if_open handler_w (Msg.error err));
-    let rec loop p =
-      H2.Body.Reader.schedule_read
-        reqb
-        ~on_eof:(fun () ->
-          Lo.debug (fun m -> m "on_eof");
-          ())
-        ~on_read:(fun buf ~off ~len ->
-          let process_msg () =
-            let buf = Iobuf.of_bigstring buf ~pos:off ~len in
-            (* Lo.debug (fun m -> m "on_read: off=%d len=%d" off len); *)
-            let p, msgs = Parser.fill p buf in
-            (* Queue.iter msgs ~f:(fun msg -> Lo.debug (fun m -> m "<- %a" Msg.pp msg)); *)
-            (* Lo.debug (fun m -> m "read %d msgs" (Queue.length msgs)); *)
-            Pipe.transfer_in_without_pushback sdk_w ~from:msgs;
-            p
-          in
-          match process_msg () with
-          | exception exn ->
-            H2.Reqd.report_exn reqd exn;
-            Monitor.send_exn monitor exn
-          | p -> loop p)
+    (* The runtime keeps its side open while the invocation runs. *)
+    let rec receive p =
+      Httpd_async.Body.next req.body
+      >>= function
+      | Ok (Some data) ->
+        let p, msgs = Parser.fill p (Iobuf.of_string data) in
+        Pipe.transfer_in_without_pushback sdk_w ~from:msgs;
+        receive p
+      | Ok None ->
+        Lo.debug (fun m -> m "the runtime has sent everything");
+        Deferred.unit
+      | Error err ->
+        Lo.debug (fun m -> m "request: %s" (Httpd.Server.error_to_string err));
+        Deferred.unit
     in
-    (* This will not stop t till EOF normally? *)
-    loop (Parser.create ())
+    don't_wait_for (within' ~monitor (fun () -> receive (Parser.create ())));
+    send_out_messages sdk_r
 ;;
 
-let request_handler svcs addr (reqd : H2.Reqd.t) =
-  let req = H2.Reqd.request reqd in
-  Lo.debug (fun m -> m "got request %a" H2.Request.pp_hum req);
+let handler svcs (req : Httpd_async.request) =
+  Lo.debug (fun m ->
+    m "got request %s %s" (Navette_kit.Method.to_string req.meth) req.target);
   let target = String.split req.target ~on:'/' in
   (* TODO: check header content-type and check that we support the
      protocol version.
@@ -561,28 +538,29 @@ let request_handler svcs addr (reqd : H2.Reqd.t) =
     let svcs =
       Map.fold svcs ~init:[] ~f:(fun ~key:_ ~data a -> Service.description data :: a)
     in
-    handle_discover addr reqd svcs
-  | `POST, "invoke" :: svc :: hdl :: _ -> on_invoke reqd svcs svc hdl
+    return (handle_discover req svcs)
+  | `POST, "invoke" :: svc :: hdl :: _ -> return (on_invoke req svcs svc hdl)
   | _, _target ->
-    (* TODO: return 404 *)
     Lo.err (fun m -> m "unknown target %s" req.target);
-    failwith ("unknown target " ^ req.target)
+    return (Httpd_async.response 404 Empty)
 ;;
 
-let error_handler _addr ?request:_ _err _f =
-  Lo.err (fun m -> m "Got err");
-  ()
+(* An invocation may stay quiet for as long as its longest step or timer. *)
+let config =
+  { Httpd.Server.default_config with read_timeout = Float.infinity }
 ;;
 
 let create_server port svcs =
   Lo.debug (fun m -> m "Starting server at port %d" port);
+  let on_error _req exn _backtrace =
+    Lo.err (fun m -> m "handler error %a" Exn.pp exn)
+  in
+  let server = Httpd_async.create ~config ~on_error (handler svcs) in
   Tcp.Server.create_sock
     ~on_handler_error:
-      (`Call (fun _ exn -> Lo.err (fun m -> m "handler error %a" Exn.pp exn)))
+      (`Call (fun _ exn -> Lo.err (fun m -> m "connection error %a" Exn.pp exn)))
     (Tcp.Where_to_listen.of_port port)
-    (H2_async.Server.create_connection_handler
-       ~request_handler:(request_handler svcs)
-       ~error_handler)
+    (fun _addr sock -> Httpd_async.serve server (Socket.fd sock))
 ;;
 
 (* Type of a Restate SDK. It has N services indexed by name, each of

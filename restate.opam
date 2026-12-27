@@ -19,13 +19,13 @@ depends: [
   "jsont"
   "bytesrw"
   "ocaml-protoc-plugin" {>= "6.2.0"}
-  "h2"
-  "h2-async"
   "logs"
   "http-date" {>= "0.2"}
   "ptime"
   "uri"
   "navette-httpc"
+  "navette-httpd"
+  "navette-kit"
   "navette-async"
   "odoc" {with-doc}
 ]

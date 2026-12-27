@@ -18,13 +18,15 @@
   jsont.bytesrw
   ocaml-protoc-plugin
   ocaml-protoc-plugin.google_types
-  h2-async
   logs
   http-date
   ptime.clock
   uri
   navette-async.httpc
-  navette-httpc))
+  navette-async.httpd
+  navette-httpc
+  navette-httpd
+  navette-kit))
 
 (rule
  (targets protocol.ml discovery.ml)

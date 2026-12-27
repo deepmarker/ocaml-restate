@@ -50,7 +50,7 @@ This covers version 5 of the [service protocol](https://github.com/restatedev/se
 
 ## Installing
 
-[navette](https://github.com/ocaml-sdks/navette), the HTTP client, is not in opam yet:
+[navette](https://github.com/ocaml-sdks/navette), the HTTP client and server, is not in opam yet:
 
 ```sh
 opam pin add -n https://github.com/ocaml-sdks/navette.git
