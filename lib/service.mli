@@ -72,7 +72,7 @@ module Syscall : sig
   type t =
     | Sleep of
         { duration : Time_ns.Span.t
-        ; iv : unit Ivar.t
+        ; iv : unit Or_error.t Ivar.t
         ; name : string option
         }
     | Run of Block.t
@@ -111,6 +111,18 @@ module Handler : sig
     -> unit
     -> ('ctx, 'ty, 'i, 'o, 'e) handler
 end
+
+(** Raised by {!sleep} and {!run}, and the error of {!run_or_error}, when the
+    invocation is cancelled.
+
+    A cancellation reaches the steps and timers that are waited for when it comes,
+    or else the next one. Those after run as usual, for the handler to undo what it
+    did. A handler without any runs to its end. The body of a step under way is not
+    interrupted: its result is dropped.
+
+    A cancelled invocation is not retried: unless its handler returns a value or a
+    terminal failure, it ends with failure 409, "cancelled". *)
+exception Cancelled
 
 val sleep : _ Context.t -> Time_ns.Span.t -> unit Deferred.t
 

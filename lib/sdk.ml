@@ -38,6 +38,7 @@ module Msg = struct
     | RunCommand of RunCommandMessage.t
     | SleepCompletionNotification of SleepCompletionNotificationMessage.t
     | RunCompletionNotification of RunCompletionNotificationMessage.t
+    | SignalNotification of SignalNotificationMessage.t
   [@@deriving variants]
 
   let pp ppf t =
@@ -55,6 +56,10 @@ module Msg = struct
     | RunCommand _ -> Format.pp_print_string ppf "RunCommand"
     | SleepCompletionNotification _ ->
       Format.pp_print_string ppf "SleepCompletionNotification"
+    | SignalNotification { signal_id = `Idx i; _ } -> Format.fprintf ppf "Signal %d" i
+    | SignalNotification { signal_id = `Name s; _ } -> Format.fprintf ppf "Signal %s" s
+    | SignalNotification { signal_id = `not_set; _ } ->
+      Format.pp_print_string ppf "Signal"
   ;;
 
   let code = function
@@ -68,6 +73,7 @@ module Msg = struct
     | RunCommand _ -> 0x0411
     | SleepCompletionNotification _ -> 0x800c
     | RunCompletionNotification _ -> 0x8011
+    | SignalNotification _ -> 0xfbff
   ;;
 
   let of_proto code rd =
@@ -87,6 +93,8 @@ module Msg = struct
     | 0x8011 ->
       RunCompletionNotification
         (RunCompletionNotificationMessage.from_proto rd |> PResult.ok_exn)
+    | 0xfbff ->
+      SignalNotification (SignalNotificationMessage.from_proto rd |> PResult.ok_exn)
     | _ -> raise_s [%message "Msg.of_proto: unknown code" ~(code : int)]
   ;;
 
@@ -101,6 +109,7 @@ module Msg = struct
     | RunCommand msg -> RunCommandMessage.to_proto msg
     | SleepCompletionNotification msg -> SleepCompletionNotificationMessage.to_proto msg
     | RunCompletionNotification msg -> RunCompletionNotificationMessage.to_proto msg
+    | SignalNotification msg -> SignalNotificationMessage.to_proto msg
   ;;
 
   (* Cannot write packed directly because I cannot name the type in
@@ -134,6 +143,90 @@ module Msg = struct
   ;;
 end
 
+(* Which steps and timers the cancellation of an invocation reaches: those waited for
+   when it comes, or else the next one. A replay has to reach the same ones, whatever the
+   order in which the handler asks for them again, so for a cancellation that is in the
+   history this is read from the order of the journal. *)
+module Cancellation = struct
+  type t =
+    { mutable next : int (* identifiers count up from 0 *)
+    ; waiting : (Error.t -> unit) Int.Table.t
+    ; mutable reached : Int.Set.t option (* None until cancelled *)
+    }
+
+  let is_cancel = function
+    | Msg.SignalNotification { signal_id = `Idx 1; _ } -> true
+    | _ -> false
+  ;;
+
+  (* Commands are in the order of their identifiers. *)
+  let reached_in_history history =
+    let journal = Queue.to_list history in
+    match List.split_while journal ~f:(Fn.non is_cancel) with
+    | _, [] -> None
+    | before, _cancel :: _ ->
+      let ids f = Int.Set.of_list (List.filter_map before ~f) in
+      let commands =
+        ids (function
+          | Msg.SleepCommand { result_completion_id = id; _ }
+          | RunCommand { result_completion_id = id; _ } -> Some id
+          | _ -> None)
+      in
+      let completed =
+        ids (function
+          | Msg.SleepCompletionNotification { completion_id = id; _ }
+          | RunCompletionNotification { completion_id = id; _ } -> Some id
+          | _ -> None)
+      in
+      let waiting = Set.diff commands completed in
+      if not (Set.is_empty waiting)
+      then Some waiting
+      else (
+        let next = Option.value_map (Set.max_elt commands) ~default:0 ~f:succ in
+        Some (Int.Set.singleton next))
+  ;;
+
+  let create history =
+    { next = 0
+    ; waiting = Int.Table.create ()
+    ; reached = reached_in_history history
+    }
+  ;;
+
+  let is_cancelled t = Option.is_some t.reached
+  let error = Error.of_exn Service.Cancelled
+
+  (* The next step or timer, that [fail] ends. False if the cancellation has. *)
+  let add t id ~fail =
+    t.next <- id + 1;
+    match t.reached with
+    | Some reached when Set.mem reached id ->
+      fail error;
+      false
+    | Some _ -> true
+    | None ->
+      Hashtbl.set t.waiting ~key:id ~data:fail;
+      true
+  ;;
+
+  let completed t id = Hashtbl.remove t.waiting id
+
+  (* Only the first one counts, as in a replay. *)
+  let cancel t =
+    if not (is_cancelled t)
+    then (
+      let waiting = t.waiting in
+      let reached =
+        if Hashtbl.is_empty waiting
+        then Int.Set.singleton t.next
+        else Int.Set.of_list (Hashtbl.keys waiting)
+      in
+      t.reached <- Some reached;
+      Hashtbl.iter waiting ~f:(fun fail -> fail error);
+      Hashtbl.clear waiting)
+  ;;
+end
+
 module SysCallCtx = struct
   type t =
     { r : Msg.t Pipe.Reader.t (* read from SDK *)
@@ -162,7 +255,8 @@ module SysCallCtx = struct
       return msg
     | `Nothing_available ->
       Lo.debug (fun m -> m "send_or_receive: nothing available");
-      f () >>= fun msg -> Pipe.write w msg >>| fun () -> msg
+      (* [w] is closed if the handler ended without this step, once cancelled. *)
+      f () >>= fun msg -> Pipe.write_if_open w msg >>| fun () -> msg
   ;;
 end
 
@@ -188,7 +282,7 @@ let on_sleep ?name duration sctx result_completion_id iv =
     | Msg.SleepCompletionNotification _msg ->
       (* Replay phase: get sleep message from log. v must be a SleepMessage. *)
       Lo.debug (fun m -> m "got SleepCompletion notif");
-      Ivar.fill_if_empty iv ()
+      Ivar.fill_if_empty iv (Ok ())
     | _ -> assert false)
 ;;
 
@@ -249,6 +343,8 @@ let run_handler monitor f ctx input output r w history =
   (* Here, messages need to be DISPATCHED. Use dynarrays of Mvars. *)
   let syscalls = Dynarray.create () in
   let res = Ivar.create () in
+  let cancellation = Cancellation.create history in
+  let fail iv err = Ivar.fill_if_empty iv (Error err) in
   let process_syscall = function
     | Service.Syscall.Sleep { duration; iv; name } ->
       Lo.debug (fun m -> m "sleep received");
@@ -256,9 +352,10 @@ let run_handler monitor f ctx input output r w history =
       let history = Msg.get_history_for_id history id in
       let sdk = SysCallCtx.create w history in
       Dynarray.add_last syscalls sdk;
-      don't_wait_for (on_sleep ?name duration sdk id iv);
+      if Cancellation.add cancellation id ~fail:(fail iv)
+      then don't_wait_for (on_sleep ?name duration sdk id iv);
       Deferred.unit
-    | Run block ->
+    | Run (Service.Block.Block { iv; _ } as block) ->
       let id = Dynarray.length syscalls in
       (* HERE, important, put all historical messages into handler's
          queue *)
@@ -266,7 +363,8 @@ let run_handler monitor f ctx input output r w history =
       let history = Msg.get_history_for_id history id in
       let sdk = SysCallCtx.create w history in
       Dynarray.add_last syscalls sdk;
-      don't_wait_for (on_run block ctx sdk id);
+      if Cancellation.add cancellation id ~fail:(fail iv)
+      then don't_wait_for (on_run block ctx sdk id);
       Deferred.unit
   in
   don't_wait_for (Pipe.iter client_in ~f:process_syscall);
@@ -288,13 +386,22 @@ let run_handler monitor f ctx input output r w history =
       Pipe.write sctx.to_handler x
     | RunCompletionNotification msg as x ->
       let sctx = Dynarray.get syscalls msg.completion_id in
-      Pipe.write sctx.to_handler x
+      Cancellation.completed cancellation msg.completion_id;
+      (* Nobody reads it if the step was cancelled. *)
+      Pipe.write_without_pushback sctx.to_handler x;
+      Deferred.unit
     | SleepCommand msg as x ->
       let sctx = Dynarray.get syscalls msg.result_completion_id in
       Pipe.write sctx.to_handler x
     | SleepCompletionNotification msg as x ->
       let sctx = Dynarray.get syscalls msg.completion_id in
-      Pipe.write sctx.to_handler x
+      Cancellation.completed cancellation msg.completion_id;
+      Pipe.write_without_pushback sctx.to_handler x;
+      Deferred.unit
+    | SignalNotification _ as x ->
+      (* Handlers cannot wait for the other signals. *)
+      if Cancellation.is_cancel x then Cancellation.cancel cancellation;
+      Deferred.unit
     | _ ->
       Lo.err (fun m -> m "unhandled case!");
       assert false
@@ -305,23 +412,31 @@ let run_handler monitor f ctx input output r w history =
     (within' ~monitor (fun () ->
        Pipe.iter r ~f:on_runtime_msg >>= fun _end_st -> Deferred.unit));
   (* Wait for handler result and end the interaction with runtime. *)
+  let fail_invocation failure =
+    let msg = Protocol.OutputCommandMessage.(make ~result:(`Failure failure) ()) in
+    Pipe.write_if_open w (Msg.outputcommand msg)
+    >>= fun () -> Pipe.write_if_open w (Msg.end_ ())
+  in
   let last_messages =
     Ivar.read res
     >>= function
+    | (Error _ | Ok (Error _)) as result
+      when Cancellation.is_cancelled cancellation
+           && not
+                (match result with
+                 | Ok (Error failure) -> Service.is_terminal_failure failure
+                 | _ -> false) ->
+      (* Retrying it would undo the cancellation. *)
+      fail_invocation (Protocol.Failure.make ~code:409 ~message:"cancelled" ())
     | Error exn ->
       (* terminal error *)
       let message = Exn.to_string exn in
-      let fail = Protocol.Failure.make ~code:500 ~message () in
-      let msg = Protocol.OutputCommandMessage.(make ~result:(`Failure fail) ()) in
-      Pipe.write_if_open w (Msg.outputcommand msg)
-      >>= fun () -> Pipe.write_if_open w (Msg.end_ ())
+      fail_invocation (Protocol.Failure.make ~code:500 ~message ())
     | Ok (Error failure) when Service.is_terminal_failure failure ->
       (* A client error: the request is wrong and stays wrong. Ending the
          invocation with it, as the handlers that return one document, instead of
          a retry that never ends. *)
-      let msg = Protocol.OutputCommandMessage.(make ~result:(`Failure failure) ()) in
-      Pipe.write_if_open w (Msg.outputcommand msg)
-      >>= fun () -> Pipe.write_if_open w (Msg.end_ ())
+      fail_invocation failure
     | Ok (Error { Protocol.Failure.code; message }) ->
       (* non terminal: the runtime retries *)
       let msg = Protocol.ErrorMessage.make ~code ~message () in

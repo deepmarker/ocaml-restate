@@ -1,5 +1,5 @@
 (tests
- (names test_restate test_client)
+ (names test_restate test_client test_cancel)
  (preprocess
   (pps ppx_jane))
  (libraries core async jsont ocaml-protoc-plugin restate uri))

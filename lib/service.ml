@@ -97,6 +97,8 @@ module IO = struct
   ;;
 end
 
+exception Cancelled
+
 module RunContext = struct
   type t = unit
   (* TODO: add more context when/if needed. *)
@@ -121,7 +123,7 @@ module Syscall = struct
   type t =
     | Sleep of
         { duration : Time_ns.Span.t
-        ; iv : unit Ivar.t
+        ; iv : unit Or_error.t Ivar.t
         ; name : string option
         }
     | Run of Block.t
@@ -179,7 +181,7 @@ end
 (* Below are client syscalls (to be called by handlers). *)
 let sleep { Context.syscalls; _ } ts =
   let iv = Ivar.create () in
-  Pipe.write syscalls (Syscall.sleep ts iv) >>= fun () -> Ivar.read iv
+  Pipe.write syscalls (Syscall.sleep ts iv) >>= fun () -> Ivar.read iv >>| ok_exn
 ;;
 
 (* If f raises, it should return a terminal error. *)

@@ -44,9 +44,13 @@ dune exec example/main.exe -- call 41
 
 A failure that a handler returns with a 4xx code, other than 408 and 429, ends the invocation, and so does an exception. Restate retries the others.
 
+## Cancellation
+
+Cancelling an invocation raises `Service.Cancelled` from the `run` or `sleep` it waits for, or else from the next one. Those after run as usual, so a handler can undo what it did. A handler without any runs to its end. A cancelled invocation is never retried: if its handler fails, it ends with failure 409, "cancelled". See [service.mli](lib/service.mli).
+
 ## What is missing
 
-This covers version 5 of the [service protocol](https://github.com/restatedev/service-protocol), and of it only `run` and `sleep`. Workflows can be described but not run yet, and there is no state, no awakeables, no calls from one handler to another, and no verification of request identity.
+This covers version 5 of the [service protocol](https://github.com/restatedev/service-protocol), and of it only `run` and `sleep`. Workflows can be described but not run yet, and there is no state, no awakeables, no signals but cancellation, no calls from one handler to another, and no verification of request identity.
 
 ## Installing
 
